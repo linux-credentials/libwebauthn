@@ -34,8 +34,9 @@ pub use model::{
     Ctap2CredentialManagementResponse, Ctap2RPData,
 };
 pub use model::{
-    Ctap2GetAssertionRequest, Ctap2GetAssertionRequestExtensions, Ctap2GetAssertionResponse,
-    Ctap2GetAssertionResponseExtensions, Ctap2PrfGetAssertionInput, Ctap2PrfSalts,
+    Ctap2GetAssertionOptions, Ctap2GetAssertionRequest, Ctap2GetAssertionRequestExtensions,
+    Ctap2GetAssertionResponse, Ctap2GetAssertionResponseExtensions, Ctap2PrfGetAssertionInput,
+    Ctap2PrfSalts,
 };
 pub use model::{Ctap2LargeBlobsRequest, Ctap2LargeBlobsResponse};
 pub use model::{
