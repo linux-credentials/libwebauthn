@@ -55,6 +55,6 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get install libudev-dev libdbus-1-dev libsodium-dev libnfc-dev libpcsclite-dev publicsuffix
       - name: Install declared MSRV toolchain
-        run: rustup toolchain install 1.88 --profile minimal
+        run: rustup toolchain install 1.89 --profile minimal
       - name: Check against declared MSRV
-        run: cargo +1.88 check --workspace --all-features
+        run: cargo +1.89 check --workspace --all-features
