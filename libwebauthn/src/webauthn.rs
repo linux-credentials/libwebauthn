@@ -16,6 +16,8 @@
 pub mod error;
 pub mod pin_uv_auth_token;
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use tracing::{debug, info, instrument, trace, warn, Level};
 
@@ -30,7 +32,9 @@ use crate::ops::webauthn::{
 use crate::ops::webauthn::{MakeCredentialRequest, MakeCredentialResponse};
 use crate::proto::ctap1::Ctap1;
 use crate::proto::ctap2::cbor::CborRequest;
-use crate::proto::ctap2::preflight::{ctap2_preflight, ctap2_preflight_with_appid};
+use crate::proto::ctap2::preflight::{
+    ctap2_preflight, ctap2_preflight_with_appid, ctap2_preflight_with_uv_auth, PreflightUvAuth,
+};
 use crate::proto::ctap2::{
     Ctap2, Ctap2ClientPinRequest, Ctap2GetAssertionRequest, Ctap2GetAssertionResponse,
     Ctap2GetInfoResponse, Ctap2MakeCredentialRequest, Ctap2PublicKeyCredentialDescriptor,
@@ -313,6 +317,35 @@ async fn make_credential_u2f<C: Channel>(
         .try_upgrade(op)
 }
 
+/// Whether the device may hold allowList credentials that a preflight without user
+/// verification cannot see. A credProtect=3 (`userVerificationRequired`) credential is only
+/// reported to a getAssertion carrying UV (CTAP 2.1 §12.1), and the platform only acquires a
+/// pinUvAuthToken when the RP does not discourage UV.
+fn may_hide_credentials_without_uv(
+    info: &Ctap2GetInfoResponse,
+    user_verification: UserVerificationRequirement,
+) -> bool {
+    info.supports_extension("credProtect")
+        && info.is_uv_protected()
+        && !user_verification.is_discouraged()
+}
+
+/// None of the allowed credentials are on this device. The spec still requires some form of
+/// user interaction before reporting that, so run a dummy request, ignore its result and
+/// return CTAP2_ERR_NO_CREDENTIALS.
+async fn no_credentials_after_dummy_request<C: Channel, T>(
+    channel: &mut C,
+    timeout: Duration,
+) -> Result<T, WebAuthnError<C::TransportError>> {
+    warn!("Preflight removed all credentials from the allow-list. Sending dummy request and erroring out");
+    let dummy_request: Ctap2MakeCredentialRequest = Ctap2MakeCredentialRequest::dummy();
+    channel
+        .send_ux_update(UvUpdate::PresenceRequired.into())
+        .await;
+    let _ = channel.ctap2_make_credential(&dummy_request, timeout).await;
+    Err(WebAuthnError::Ctap(CtapError::NoCredentials))
+}
+
 async fn get_assertion_fido2<C: Channel>(
     channel: &mut C,
     op: &GetAssertionRequest,
@@ -337,6 +370,10 @@ async fn get_assertion_fido2<C: Channel>(
         Ctap2GetAssertionRequest::from_webauthn_request(op, &get_info_response)?;
     filter_oversized_credentials(&get_info_response, &mut ctap2_request.allow);
 
+    // Set when the preflight found nothing but the device may be hiding credentials that
+    // require user verification. The allowList is then re-filtered once a pinUvAuthToken
+    // is available.
+    let mut needs_uv_preflight = false;
     if C::supports_preflight() {
         let filtered_allow_list = ctap2_preflight(
             channel,
@@ -346,27 +383,27 @@ async fn get_assertion_fido2<C: Channel>(
         )
         .await?;
         if filtered_allow_list.is_empty() && !op.allow.is_empty() {
-            // We filtered out everything in preflight, meaning none of the allowed
-            // credentials are present on this device. So we error out here
-            // But the spec requires some form of user interaction, so we run a
-            // dummy request, ignore the result and error out.
-            warn!("Preflight removed all credentials from the allow-list. Sending dummy request and erroring out");
-            let dummy_request: Ctap2MakeCredentialRequest = Ctap2MakeCredentialRequest::dummy();
-            channel
-                .send_ux_update(UvUpdate::PresenceRequired.into())
-                .await;
-            let _ = channel
-                .ctap2_make_credential(&dummy_request, op.timeout)
-                .await;
-            return Err(WebAuthnError::Ctap(CtapError::NoCredentials));
+            if may_hide_credentials_without_uv(&get_info_response, op.user_verification) {
+                // credProtect=3 credentials are invisible to a preflight without UV
+                // (CTAP 2.1 §12.1). Keep the allowList and retry with a pinUvAuthToken.
+                debug!(
+                    "Preflight found no credentials without UV. Retrying after user verification"
+                );
+                needs_uv_preflight = true;
+            } else {
+                return no_credentials_after_dummy_request(channel, op.timeout).await;
+            }
+        } else {
+            ctap2_request.allow = filtered_allow_list;
         }
-        ctap2_request.allow = filtered_allow_list;
     } else if ctap2_request.allow.is_empty() && !op.allow.is_empty() {
         // No preflight (cable): all entries were oversized, so don't fall through to an empty allowList.
         return Err(WebAuthnError::Ctap(CtapError::NoCredentials));
     }
 
-    enforce_get_assertion_limits(&ctap2_request, &get_info_response)?;
+    if !needs_uv_preflight {
+        enforce_get_assertion_limits(&ctap2_request, &get_info_response)?;
+    }
 
     let response = loop {
         let uv_auth_used = user_verification(
@@ -376,6 +413,44 @@ async fn get_assertion_fido2<C: Channel>(
             op.timeout,
         )
         .await?;
+
+        if needs_uv_preflight {
+            let uv_auth = ctap2_request
+                .pin_auth_param
+                .as_deref()
+                .zip(ctap2_request.pin_auth_proto)
+                .map(|(param, protocol)| PreflightUvAuth { param, protocol });
+            let Some(uv_auth) = uv_auth else {
+                // No pinUvAuthToken came out of user verification, so the hidden
+                // credentials cannot be probed: same outcome as a failed preflight.
+                return no_credentials_after_dummy_request(channel, op.timeout).await;
+            };
+            let filtered_allow_list = match ctap2_preflight_with_uv_auth(
+                channel,
+                &ctap2_request.allow,
+                &ctap2_request.client_data_hash,
+                &op.relying_party_id,
+                uv_auth,
+            )
+            .await
+            {
+                Ok(list) => list,
+                // A stale cached token is evicted and the loop retries, as for getAssertion.
+                Err(e) => handle_errors!(
+                    channel,
+                    Err::<Ctap2GetAssertionResponse, _>(e),
+                    uv_auth_used,
+                    op.timeout
+                ),
+            };
+            if filtered_allow_list.is_empty() {
+                return no_credentials_after_dummy_request(channel, op.timeout).await;
+            }
+            ctap2_request.allow = filtered_allow_list;
+            needs_uv_preflight = false;
+            enforce_get_assertion_limits(&ctap2_request, &get_info_response)?;
+        }
+
         // Order is important here!
         // We can error out in calculate_hmac() with PlatformError's,
         // so only send out the UvUpdate after we are done with hmac.
@@ -1089,6 +1164,260 @@ mod tests {
                 Some(WebAuthnError::Platform(
                     PlatformError::InvalidDeviceResponse
                 ))
+            ));
+        }
+    }
+
+    /// credProtect=3 credentials are invisible to a preflight without UV (CTAP 2.1 §12.1).
+    mod uv_preflight {
+        use super::*;
+        use crate::fido::AuthenticatorDataFlags;
+        use crate::proto::ctap2::cbor::{self, CborRequest, CborResponse, Value};
+        use crate::proto::ctap2::{
+            Ctap2AuthTokenPermissionRole, Ctap2CommandCode, Ctap2PinUvAuthProtocol,
+            Ctap2PublicKeyCredentialType, Ctap2UserVerifiableRequest,
+            Ctap2UserVerificationOperation,
+        };
+        use crate::transport::mock::channel::MockChannel;
+        use crate::transport::{Ctap2AuthTokenPermission, Ctap2AuthTokenStore};
+        use serde_bytes::ByteBuf;
+        use std::collections::{BTreeMap, HashMap};
+
+        const RP_ID: &str = "example.com";
+        const TOKEN: [u8; 32] = [0x42; 32];
+
+        fn descriptor(id: &[u8]) -> Ctap2PublicKeyCredentialDescriptor {
+            Ctap2PublicKeyCredentialDescriptor {
+                id: ByteBuf::from(id.to_vec()),
+                r#type: Ctap2PublicKeyCredentialType::PublicKey,
+                transports: None,
+            }
+        }
+
+        /// A PIN-protected authenticator; `cred_protect` toggles the credProtect extension.
+        fn info(cred_protect: bool) -> Ctap2GetInfoResponse {
+            Ctap2GetInfoResponse {
+                versions: vec!["FIDO_2_1".to_string()],
+                extensions: cred_protect.then(|| vec!["credProtect".to_string()]),
+                options: Some(HashMap::from([
+                    ("clientPin".to_string(), true),
+                    ("pinUvAuthToken".to_string(), true),
+                ])),
+                pin_auth_protos: Some(vec![2]),
+                ..Default::default()
+            }
+        }
+
+        fn ok_response<T: serde::Serialize>(value: &T) -> CborResponse {
+            CborResponse {
+                status_code: CtapError::Ok,
+                data: Some(cbor::to_vec(value).unwrap()),
+            }
+        }
+
+        fn error_response(status_code: CtapError) -> CborResponse {
+            CborResponse {
+                status_code,
+                data: None,
+            }
+        }
+
+        fn assertion_response(flags: AuthenticatorDataFlags) -> CborResponse {
+            use sha2::{Digest, Sha256};
+            let mut auth_data = Sha256::digest(RP_ID.as_bytes()).to_vec();
+            auth_data.push(flags.bits());
+            auth_data.extend_from_slice(&[0u8; 4]);
+            let mut map: BTreeMap<u64, Value> = BTreeMap::new();
+            map.insert(0x02, Value::Bytes(auth_data));
+            map.insert(0x03, Value::Bytes(vec![0xAAu8; 64]));
+            ok_response(&map)
+        }
+
+        fn assertion_request(
+            allow: Vec<Ctap2PublicKeyCredentialDescriptor>,
+            user_verification: UserVerificationRequirement,
+        ) -> GetAssertionRequest {
+            GetAssertionRequest {
+                hints: vec![],
+                relying_party_id: RP_ID.to_string(),
+                challenge: vec![0u8; 32],
+                origin: format!("https://{RP_ID}"),
+                top_origin: None,
+                allow,
+                extensions: None,
+                user_verification,
+                timeout: Duration::from_secs(30),
+            }
+        }
+
+        /// Stores a ga pinUvAuthToken for RP_ID, as left behind by an earlier PIN entry.
+        fn channel_with_cached_token() -> MockChannel {
+            let mut channel = MockChannel::new();
+            let mut data = AuthTokenData::new(
+                vec![0u8; 64],
+                Ctap2PinUvAuthProtocol::Two,
+                cosey::PublicKey::EcdhEsHkdf256Key(cosey::EcdhEsHkdf256PublicKey {
+                    x: cosey::Bytes::try_from([1u8; 32].as_slice()).unwrap(),
+                    y: cosey::Bytes::try_from([2u8; 32].as_slice()).unwrap(),
+                }),
+                Ctap2UserVerificationOperation::GetPinUvAuthTokenUsingPinWithPermissions,
+            );
+            data.store_auth_token(
+                Ctap2AuthTokenPermission::new(
+                    Ctap2PinUvAuthProtocol::Two,
+                    Ctap2AuthTokenPermissionRole::GET_ASSERTION,
+                    Some(RP_ID),
+                ),
+                TOKEN.to_vec(),
+            );
+            channel.store_auth_data(data);
+            channel
+        }
+
+        fn preflight_request(
+            cred: &Ctap2PublicKeyCredentialDescriptor,
+            op: &GetAssertionRequest,
+            uv_auth: Option<(&[u8], u32)>,
+        ) -> CborRequest {
+            let mut request = Ctap2GetAssertionRequest {
+                relying_party_id: RP_ID.to_string(),
+                client_data_hash: ByteBuf::from(op.client_data_hash()),
+                allow: vec![cred.clone()],
+                extensions: None,
+                options: Some(Default::default()),
+                pin_auth_param: uv_auth.map(|(param, _)| ByteBuf::from(param)),
+                pin_auth_proto: uv_auth.map(|(_, protocol)| protocol),
+            };
+            // Silent probe: up=false, uv=false (the options type is not exported here).
+            let options = request.options.as_mut().unwrap();
+            options.require_user_presence = false;
+            options.require_user_verification = false;
+            (&request).try_into().unwrap()
+        }
+
+        fn get_info_request() -> CborRequest {
+            CborRequest::new(Ctap2CommandCode::AuthenticatorGetInfo)
+        }
+
+        fn dummy_request() -> CborRequest {
+            (&Ctap2MakeCredentialRequest::dummy()).try_into().unwrap()
+        }
+
+        fn pin_auth_param(op: &GetAssertionRequest) -> Vec<u8> {
+            Ctap2PinUvAuthProtocol::Two
+                .create_protocol_object()
+                .authenticate(&TOKEN, &op.client_data_hash())
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn credential_hidden_without_uv_is_found_after_uv() {
+            let cred = descriptor(&[7u8; 16]);
+            let op = assertion_request(vec![cred.clone()], UserVerificationRequirement::Required);
+            let info = info(true);
+            let param = pin_auth_param(&op);
+
+            let mut expected = Ctap2GetAssertionRequest::from_webauthn_request(&op, &info).unwrap();
+            expected
+                .calculate_and_set_uv_auth(
+                    Ctap2PinUvAuthProtocol::Two
+                        .create_protocol_object()
+                        .as_ref(),
+                    &TOKEN,
+                )
+                .unwrap();
+
+            let mut channel = channel_with_cached_token();
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            // Without UV the authenticator hides the credProtect=3 credential.
+            channel.push_command_pair(
+                preflight_request(&cred, &op, None),
+                error_response(CtapError::NoCredentials),
+            );
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            // With a pinUvAuthParam the same probe finds it.
+            channel.push_command_pair(
+                preflight_request(&cred, &op, Some((&param, 2))),
+                assertion_response(AuthenticatorDataFlags::USER_VERIFIED),
+            );
+            channel.push_command_pair(
+                (&expected).try_into().unwrap(),
+                assertion_response(
+                    AuthenticatorDataFlags::USER_PRESENT | AuthenticatorDataFlags::USER_VERIFIED,
+                ),
+            );
+
+            let result = get_assertion_fido2(&mut channel, &op).await;
+            assert!(result.is_ok(), "hidden credential was not used: {result:?}");
+        }
+
+        #[tokio::test]
+        async fn credential_absent_even_with_uv_errors_after_dummy_request() {
+            let cred = descriptor(&[7u8; 16]);
+            let op = assertion_request(vec![cred.clone()], UserVerificationRequirement::Required);
+            let info = info(true);
+            let param = pin_auth_param(&op);
+
+            let mut channel = channel_with_cached_token();
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            channel.push_command_pair(
+                preflight_request(&cred, &op, None),
+                error_response(CtapError::NoCredentials),
+            );
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            channel.push_command_pair(
+                preflight_request(&cred, &op, Some((&param, 2))),
+                error_response(CtapError::NoCredentials),
+            );
+            channel.push_command_pair(dummy_request(), error_response(CtapError::OperationDenied));
+
+            let result = get_assertion_fido2(&mut channel, &op).await;
+            assert!(matches!(
+                result,
+                Err(WebAuthnError::Ctap(CtapError::NoCredentials))
+            ));
+        }
+
+        #[tokio::test]
+        async fn without_cred_protect_support_preflight_is_not_retried() {
+            let cred = descriptor(&[7u8; 16]);
+            let op = assertion_request(vec![cred.clone()], UserVerificationRequirement::Required);
+            let info = info(false);
+
+            let mut channel = channel_with_cached_token();
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            channel.push_command_pair(
+                preflight_request(&cred, &op, None),
+                error_response(CtapError::NoCredentials),
+            );
+            channel.push_command_pair(dummy_request(), error_response(CtapError::OperationDenied));
+
+            let result = get_assertion_fido2(&mut channel, &op).await;
+            assert!(matches!(
+                result,
+                Err(WebAuthnError::Ctap(CtapError::NoCredentials))
+            ));
+        }
+
+        #[tokio::test]
+        async fn uv_discouraged_preflight_is_not_retried() {
+            let cred = descriptor(&[7u8; 16]);
+            let op =
+                assertion_request(vec![cred.clone()], UserVerificationRequirement::Discouraged);
+            let info = info(true);
+
+            let mut channel = channel_with_cached_token();
+            channel.push_command_pair(get_info_request(), ok_response(&info));
+            channel.push_command_pair(
+                preflight_request(&cred, &op, None),
+                error_response(CtapError::NoCredentials),
+            );
+            channel.push_command_pair(dummy_request(), error_response(CtapError::OperationDenied));
+
+            let result = get_assertion_fido2(&mut channel, &op).await;
+            assert!(matches!(
+                result,
+                Err(WebAuthnError::Ctap(CtapError::NoCredentials))
             ));
         }
     }

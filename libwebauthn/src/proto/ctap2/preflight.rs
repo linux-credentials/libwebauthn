@@ -28,6 +28,38 @@ pub async fn ctap2_preflight<C: Channel>(
     ctap2_preflight_with_appid(channel, credentials, client_data_hash, rp, None).await
 }
 
+/// pinUvAuthParam and pinUvAuthProtocol attached to an authenticated pre-flight.
+#[derive(Debug, Clone, Copy)]
+pub struct PreflightUvAuth<'a> {
+    pub param: &'a [u8],
+    pub protocol: u32,
+}
+
+/// Like [`ctap2_preflight`] but sends the given pinUvAuthParam with every probe.
+///
+/// Credentials created with credProtect level 3 (`userVerificationRequired`) are
+/// invisible to a probe without user verification: the authenticator answers
+/// CTAP2_ERR_NO_CREDENTIALS even when it holds the credential (CTAP 2.1
+/// §12.1). Probing with a pinUvAuthParam lets such credentials be found.
+/// `client_data_hash` must be the hash the pinUvAuthParam was computed over.
+pub async fn ctap2_preflight_with_uv_auth<C: Channel>(
+    channel: &mut C,
+    credentials: &[Ctap2PublicKeyCredentialDescriptor],
+    client_data_hash: &[u8],
+    rp: &str,
+    uv_auth: PreflightUvAuth<'_>,
+) -> Result<Vec<Ctap2PublicKeyCredentialDescriptor>, WebAuthnError<C::TransportError>> {
+    preflight_list(
+        channel,
+        credentials,
+        client_data_hash,
+        rp,
+        None,
+        Some(uv_auth),
+    )
+    .await
+}
+
 /// Like [`ctap2_preflight`] but additionally tests each credential against an
 /// extra "appid" relying-party identifier, per the WebAuthn L3 §10.1.2 FIDO
 /// AppID Exclusion extension. If a credential is found under either the
@@ -40,6 +72,25 @@ pub async fn ctap2_preflight_with_appid<C: Channel>(
     rp: &str,
     appid_exclude: Option<&str>,
 ) -> Result<Vec<Ctap2PublicKeyCredentialDescriptor>, WebAuthnError<C::TransportError>> {
+    preflight_list(
+        channel,
+        credentials,
+        client_data_hash,
+        rp,
+        appid_exclude,
+        None,
+    )
+    .await
+}
+
+async fn preflight_list<C: Channel>(
+    channel: &mut C,
+    credentials: &[Ctap2PublicKeyCredentialDescriptor],
+    client_data_hash: &[u8],
+    rp: &str,
+    appid_exclude: Option<&str>,
+    uv_auth: Option<PreflightUvAuth<'_>>,
+) -> Result<Vec<Ctap2PublicKeyCredentialDescriptor>, WebAuthnError<C::TransportError>> {
     debug!(
         cred_count = credentials.len(),
         "Credential list before preflight"
@@ -48,7 +99,9 @@ pub async fn ctap2_preflight_with_appid<C: Channel>(
     let mut filtered_list = Vec::new();
     for credential in credentials {
         // Test against the canonical rpId first.
-        if let Some(matched) = preflight_one(channel, credential, client_data_hash, rp).await? {
+        if let Some(matched) =
+            preflight_one(channel, credential, client_data_hash, rp, uv_auth).await?
+        {
             trace!(?credential, "Found already known credential under rpId");
             filtered_list.push(matched);
             continue;
@@ -60,7 +113,7 @@ pub async fn ctap2_preflight_with_appid<C: Channel>(
         // same way the U2F device hashed the original AppID.
         if let Some(appid) = appid_exclude {
             if let Some(matched) =
-                preflight_one(channel, credential, client_data_hash, appid).await?
+                preflight_one(channel, credential, client_data_hash, appid, uv_auth).await?
             {
                 trace!(
                     ?credential,
@@ -85,6 +138,7 @@ async fn preflight_one<C: Channel>(
     credential: &Ctap2PublicKeyCredentialDescriptor,
     client_data_hash: &[u8],
     rp: &str,
+    uv_auth: Option<PreflightUvAuth<'_>>,
 ) -> Result<Option<Ctap2PublicKeyCredentialDescriptor>, WebAuthnError<C::TransportError>> {
     let preflight_request = Ctap2GetAssertionRequest {
         relying_party_id: rp.to_string(),
@@ -95,8 +149,8 @@ async fn preflight_one<C: Channel>(
             require_user_presence: false,
             require_user_verification: false,
         }),
-        pin_auth_param: None,
-        pin_auth_proto: None,
+        pin_auth_param: uv_auth.map(|a| ByteBuf::from(a.param)),
+        pin_auth_proto: uv_auth.map(|a| a.protocol),
     };
     match channel
         .ctap2_get_assertion(&preflight_request, Duration::from_secs(2))
