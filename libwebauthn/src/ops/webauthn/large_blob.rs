@@ -4,7 +4,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
 use tracing::{debug, trace, warn};
@@ -147,9 +147,9 @@ pub(crate) struct LargeBlobMapEntry {
 impl LargeBlobMapEntry {
     /// `Ok(None)` on AEAD failure (skip to next entry), `Err` only on structural problems.
     fn try_decrypt<E>(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, LargeBlobError<E>> {
-        if self.nonce.len() != LARGE_BLOB_NONCE_LEN {
+        let Ok(nonce) = Nonce::try_from(self.nonce.as_slice()) else {
             return Ok(None);
-        }
+        };
         if self.orig_size > LARGE_BLOB_MAX_ORIG_SIZE {
             warn!(
                 { orig_size = self.orig_size, cap = LARGE_BLOB_MAX_ORIG_SIZE },
@@ -162,10 +162,9 @@ impl LargeBlobMapEntry {
         ad.extend_from_slice(LARGE_BLOB_AD_PREFIX);
         ad.extend_from_slice(&self.orig_size.to_le_bytes());
 
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-        let nonce = Nonce::from_slice(&self.nonce);
+        let cipher = Aes256Gcm::new(key.into());
         let plaintext_compressed = match cipher.decrypt(
-            nonce,
+            &nonce,
             aes_gcm::aead::Payload {
                 msg: &self.ciphertext,
                 aad: &ad,
@@ -285,19 +284,13 @@ fn parse_large_blob_array<E>(bytes: &[u8]) -> Result<Vec<LargeBlobMapEntry>, Lar
 /// Encrypt+compress one entry under `key`, returning the canonical CBOR map per CTAP 2.2 §6.10.3.
 pub(crate) fn encrypt_entry<E>(
     key: &[u8; 32],
-    nonce: &[u8],
+    nonce: &[u8; LARGE_BLOB_NONCE_LEN],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, LargeBlobError<E>> {
     use flate2::write::DeflateEncoder;
     use flate2::Compression;
     use std::io::Write;
 
-    if nonce.len() != LARGE_BLOB_NONCE_LEN {
-        return Err(LargeBlobError::Corrupted(format!(
-            "nonce length {} != 12",
-            nonce.len()
-        )));
-    }
     let mut compressed = Vec::new();
     {
         let mut encoder = DeflateEncoder::new(&mut compressed, Compression::default());
@@ -313,11 +306,10 @@ pub(crate) fn encrypt_entry<E>(
     ad.extend_from_slice(LARGE_BLOB_AD_PREFIX);
     ad.extend_from_slice(&(plaintext.len() as u64).to_le_bytes());
 
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce_obj = Nonce::from_slice(nonce);
+    let cipher = Aes256Gcm::new(key.into());
     let ciphertext = cipher
         .encrypt(
-            nonce_obj,
+            nonce.into(),
             aes_gcm::aead::Payload {
                 msg: &compressed,
                 aad: &ad,
@@ -514,16 +506,15 @@ fn entry_decrypts_under_key(entry: &Value, key: &[u8; 32]) -> bool {
     let (Some(ct), Some(n), Some(os)) = (ciphertext, nonce, orig_size) else {
         return false;
     };
-    if n.len() != LARGE_BLOB_NONCE_LEN {
+    let Ok(nonce_obj) = Nonce::try_from(n) else {
         return false;
-    }
+    };
     let mut ad = Vec::with_capacity(LARGE_BLOB_AD_PREFIX.len() + 8);
     ad.extend_from_slice(LARGE_BLOB_AD_PREFIX);
     ad.extend_from_slice(&os.to_le_bytes());
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce_obj = Nonce::from_slice(n);
+    let cipher = Aes256Gcm::new(key.into());
     cipher
-        .decrypt(nonce_obj, aes_gcm::aead::Payload { msg: ct, aad: &ad })
+        .decrypt(&nonce_obj, aes_gcm::aead::Payload { msg: ct, aad: &ad })
         .is_ok()
 }
 
@@ -658,8 +649,8 @@ pub(crate) async fn write_authenticator_large_blob<C: Ctap2 + ?Sized>(
     }
     let existing = fetch_or_initial(channel, max_fragment, timeout).await?;
     let mut nonce = [0u8; LARGE_BLOB_NONCE_LEN];
-    use rand::RngCore;
-    rand::thread_rng().fill_bytes(&mut nonce);
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut nonce);
     let entry_bytes = encrypt_entry(large_blob_key, &nonce, blob)?;
     let serialized = rebuild_serialized_array(&existing, large_blob_key, Some(entry_bytes))?;
     upload_serialized_array(channel, &serialized, max_fragment, pin_uv_auth, timeout).await
@@ -1224,7 +1215,7 @@ mod tests {
         expected_msg.extend_from_slice(&[0x0c, 0x00]);
         expected_msg.extend_from_slice(&offset.to_le_bytes());
         expected_msg.extend_from_slice(&Sha256::digest(chunk));
-        let mut mac = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(&token).unwrap();
+        let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&token).unwrap();
         mac.update(&expected_msg);
         let expected = mac.finalize().into_bytes();
 
@@ -1667,9 +1658,9 @@ mod tests {
         let mut aad_a = Vec::new();
         aad_a.extend_from_slice(b"blob");
         aad_a.extend_from_slice(&over.to_le_bytes());
-        let ct_a = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key))
+        let ct_a = Aes256Gcm::new(&key.into())
             .encrypt(
-                Nonce::from_slice(&nonce_a),
+                &Nonce::from(nonce_a),
                 aes_gcm::aead::Payload {
                     msg: &compressed_a,
                     aad: &aad_a,
@@ -1697,10 +1688,10 @@ mod tests {
         let mut aad = Vec::new();
         aad.extend_from_slice(b"blob");
         aad.extend_from_slice(&4u64.to_le_bytes());
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        let cipher = Aes256Gcm::new(&key.into());
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 aes_gcm::aead::Payload {
                     msg: &compressed,
                     aad: &aad,
@@ -1769,10 +1760,10 @@ mod tests {
         let mut ad = Vec::new();
         ad.extend_from_slice(LARGE_BLOB_AD_PREFIX);
         ad.extend_from_slice(&orig_size.to_le_bytes());
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+        let cipher = Aes256Gcm::new(&key.into());
         let compressed = cipher
             .decrypt(
-                Nonce::from_slice(&entry_nonce),
+                &Nonce::try_from(entry_nonce.as_slice()).unwrap(),
                 aes_gcm::aead::Payload {
                     msg: &ciphertext,
                     aad: &ad,
@@ -1987,7 +1978,7 @@ mod tests {
         expected_msg.extend_from_slice(&[0x0c, 0x00]);
         expected_msg.extend_from_slice(&offset.to_le_bytes());
         expected_msg.extend_from_slice(&Sha256::digest(chunk));
-        let mut mac = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(&token).unwrap();
+        let mut mac = <hmac::Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&token).unwrap();
         mac.update(&expected_msg);
         let full = mac.finalize().into_bytes();
 

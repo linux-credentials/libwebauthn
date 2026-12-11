@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use p256::{ecdh, NonZeroScalar};
 use p256::{PublicKey, SecretKey};
 use serde::Deserialize;
@@ -753,8 +753,10 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
-    use rand::rngs::OsRng;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    use p256::elliptic_curve::Generate;
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
 
     #[derive(Debug, Default)]
     struct RecordingStore {
@@ -793,11 +795,11 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_signature_does_not_evict() {
-        let client_private_key = NonZeroScalar::random(&mut OsRng);
-        let authenticator_secret = SecretKey::random(&mut OsRng);
+        let client_private_key = NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng));
+        let authenticator_secret = SecretKey::generate_from_rng(&mut UnwrapErr(SysRng));
         let authenticator_public_key = authenticator_secret
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
 
@@ -903,7 +905,7 @@ mod tests {
             connection_type: PxpTunnelConnectionType::QrCode {
                 routing_id: "000000".into(),
                 tunnel_id: "00".repeat(16),
-                private_key: NonZeroScalar::random(&mut OsRng),
+                private_key: NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng)),
             },
             tunnel_domain: "cable.example.com".into(),
             known_device_store: None,

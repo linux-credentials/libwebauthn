@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use aes::cipher::{block_padding::NoPadding, BlockDecryptMut};
+use aes::cipher::{block_padding::NoPadding, BlockModeDecrypt};
 use async_trait::async_trait;
 use cbc::cipher::KeyIvInit;
 use hkdf::Hkdf;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use sha2::Sha256;
 use tokio::sync::Mutex;
 use tracing::{debug, error, trace, warn};
@@ -155,7 +156,7 @@ pub(crate) fn decrypt_enc_identifier(
         error!("Invalid key or IV for AES-128-CBC encIdentifier decryption");
         return Err(PlatformError::InvalidDeviceResponse);
     };
-    let Ok(plaintext) = decryptor.decrypt_padded_vec_mut::<NoPadding>(ciphertext) else {
+    let Ok(plaintext) = decryptor.decrypt_padded_vec::<NoPadding>(ciphertext) else {
         warn!("Decrypt error while recovering device identifier");
         return Err(PlatformError::InvalidDeviceResponse);
     };
@@ -190,7 +191,7 @@ pub(crate) async fn recognize_authenticator(
 /// from the device, so a record survives device-identifier changes only via reaping.
 fn new_record_id() -> PersistentTokenRecordId {
     let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 
@@ -253,11 +254,11 @@ pub(crate) fn build_enc_identifier(
     device_identifier: &[u8; 16],
     iv: &[u8; 16],
 ) -> Vec<u8> {
-    use aes::cipher::BlockEncryptMut;
+    use aes::cipher::BlockModeEncrypt;
     type Aes128CbcEncryptor = cbc::Encryptor<aes::Aes128>;
     let key = enc_identifier_key(token).expect("encIdentifier key derivation");
     let encryptor = Aes128CbcEncryptor::new_from_slices(&key, iv).expect("valid key/iv");
-    let ciphertext = encryptor.encrypt_padded_vec_mut::<NoPadding>(device_identifier);
+    let ciphertext = encryptor.encrypt_padded_vec::<NoPadding>(device_identifier);
     let mut enc = iv.to_vec();
     enc.extend_from_slice(&ciphertext);
     enc

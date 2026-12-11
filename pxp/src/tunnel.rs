@@ -187,8 +187,10 @@ pub(crate) async fn connect(
 mod tests {
     use super::*;
     use crate::known_devices::{ClientPayload, ClientPayloadHint};
+    use p256::elliptic_curve::Generate;
     use p256::NonZeroScalar;
-    use rand::rngs::OsRng;
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
     use serde_bytes::ByteBuf;
 
     fn known_device_connection_type(public_key: Vec<u8>) -> PxpTunnelConnectionType {
@@ -207,7 +209,7 @@ mod tests {
         PxpTunnelConnectionType::QrCode {
             routing_id: "aabbcc".to_string(),
             tunnel_id: "00112233445566778899aabbccddeeff".to_string(),
-            private_key: NonZeroScalar::random(&mut OsRng),
+            private_key: NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng)),
         }
     }
 

@@ -15,18 +15,19 @@
 
 use std::time::Duration;
 
-use aes::cipher::{block_padding::NoPadding, BlockDecryptMut};
+use aes::cipher::{block_padding::NoPadding, BlockModeDecrypt};
 use async_trait::async_trait;
-use cbc::cipher::{BlockEncryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
 use cosey as cose;
 use hkdf::Hkdf;
-use hmac::Mac;
+use hmac::{KeyInit, Mac};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use p256::{
-    ecdh::EphemeralSecret, elliptic_curve::sec1::FromEncodedPoint, EncodedPoint,
-    PublicKey as P256PublicKey,
+    ecdh::EphemeralSecret,
+    elliptic_curve::{sec1::FromSec1Point, Generate},
+    PublicKey as P256PublicKey, Sec1Point,
 };
-use rand::{rngs::OsRng, thread_rng, Rng, SeedableRng};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, RngExt, SeedableRng};
 use sha2::{Digest, Sha256};
 use tracing::{error, instrument, warn, Level};
 use x509_parser::nom::AsBytes;
@@ -140,9 +141,9 @@ impl PinUvAuthProtocolOne {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            EphemeralSecret::generate_from_rng(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            EphemeralSecret::generate_from_rng(&mut UnwrapErr(SysRng))
         };
         let public_key = private_key.public_key();
         Self {
@@ -214,8 +215,8 @@ where
             );
             PlatformError::CryptoError(String::from("pin/uv crypto operation failed"))
         })?;
-        let encoded_point = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-        let Some(peer_public_key) = P256PublicKey::from_encoded_point(&encoded_point).into() else {
+        let encoded_point = Sec1Point::from_affine_coordinates(x.into(), y.into(), false);
+        let Some(peer_public_key) = P256PublicKey::from_sec1_point(&encoded_point).into() else {
             warn!("Failed to parse public key");
             return Err(PlatformError::CryptoError(String::from(
                 "pin/uv crypto operation failed",
@@ -232,7 +233,7 @@ where
 
     /// getPublicKey()
     fn get_public_key(&self) -> Result<cose::PublicKey, PlatformError> {
-        let point = EncodedPoint::from(self.public_key());
+        let point = Sec1Point::from(self.public_key());
         let x_bytes = point.x().ok_or_else(|| {
             error!("Public key is the identity point");
             PlatformError::CryptoError("public key is the identity point".into())
@@ -267,7 +268,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolOne {
                 "pin/uv crypto operation failed",
             )));
         };
-        Ok(enc.encrypt_padded_vec_mut::<NoPadding>(plaintext))
+        Ok(enc.encrypt_padded_vec::<NoPadding>(plaintext))
     }
 
     #[instrument(level = Level::DEBUG, skip_all)]
@@ -303,7 +304,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolOne {
                 "pin/uv crypto operation failed",
             )));
         };
-        let Ok(plaintext) = dec.decrypt_padded_vec_mut::<NoPadding>(ciphertext) else {
+        let Ok(plaintext) = dec.decrypt_padded_vec::<NoPadding>(ciphertext) else {
             warn!("Unpad error while decrypting");
             return Err(PlatformError::CryptoError(String::from(
                 "pin/uv crypto operation failed",
@@ -337,9 +338,9 @@ impl PinUvAuthProtocolTwo {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            EphemeralSecret::generate_from_rng(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            EphemeralSecret::generate_from_rng(&mut UnwrapErr(SysRng))
         };
         let public_key = private_key.public_key();
         Self {
@@ -394,7 +395,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolTwo {
         })?;
 
         // Let iv be a 16-byte, random bytestring.
-        let iv: [u8; 16] = thread_rng().gen();
+        let iv: [u8; 16] = rand::rng().random();
 
         // Let ct be the AES-256-CBC encryption of demPlaintext using key and iv.
         // (No padding is performed as the size of demPlaintext is required to be a multiple of the AES block length.)
@@ -404,7 +405,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolTwo {
                 "pin/uv crypto operation failed",
             )));
         };
-        let ct = enc.encrypt_padded_vec_mut::<NoPadding>(plaintext);
+        let ct = enc.encrypt_padded_vec::<NoPadding>(plaintext);
 
         // Return iv || ct.
         let mut out = Vec::from(iv);
@@ -440,7 +441,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolTwo {
                 "pin/uv crypto operation failed",
             )));
         };
-        let Ok(plaintext) = dec.decrypt_padded_vec_mut::<NoPadding>(ciphertext) else {
+        let Ok(plaintext) = dec.decrypt_padded_vec::<NoPadding>(ciphertext) else {
             warn!("Unpad error while decrypting");
             return Err(PlatformError::CryptoError(String::from(
                 "pin/uv crypto operation failed",

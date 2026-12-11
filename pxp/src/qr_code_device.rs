@@ -2,10 +2,12 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::{NonZeroScalar, SecretKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde::Serialize;
 use serde_bytes::ByteArray;
 use serde_indexed::SerializeIndexed;
@@ -155,17 +157,17 @@ impl PxpQrCodeDevice {
         store: Option<Arc<dyn PxpKnownDeviceInfoStore>>,
         transports: PxpTransports,
     ) -> Result<Self, PxpError> {
-        let private_key_scalar = NonZeroScalar::random(&mut OsRng);
+        let private_key_scalar = NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng));
         let private_key = SecretKey::from(private_key_scalar);
         let public_key: [u8; 33] = private_key
             .public_key()
             .as_affine()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .map_err(|_| PxpError::InvalidKey)?;
         let mut qr_secret = [0u8; 16];
-        OsRng.fill_bytes(&mut qr_secret);
+        UnwrapErr(SysRng).fill_bytes(&mut qr_secret);
 
         let current_unix_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
