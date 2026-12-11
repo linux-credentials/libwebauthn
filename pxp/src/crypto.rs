@@ -28,7 +28,7 @@ pub fn derive(
 }
 
 pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> Result<Vec<u8>, PxpError> {
-    let mut hmac = <Hmac<Sha256> as Mac>::new_from_slice(key).map_err(|_| PxpError::InvalidKey)?;
+    let mut hmac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| PxpError::InvalidKey)?;
     hmac.update(message);
     Ok(hmac.finalize().into_bytes().to_vec())
 }
