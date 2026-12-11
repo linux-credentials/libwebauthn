@@ -209,7 +209,7 @@ mod tests {
         PxpTunnelConnectionType::QrCode {
             routing_id: "aabbcc".to_string(),
             tunnel_id: "00112233445566778899aabbccddeeff".to_string(),
-            private_key: NonZeroScalar::random(&mut OsRng),
+            private_key: NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng)),
         }
     }
 

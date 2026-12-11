@@ -157,7 +157,7 @@ impl PxpQrCodeDevice {
         store: Option<Arc<dyn PxpKnownDeviceInfoStore>>,
         transports: PxpTransports,
     ) -> Result<Self, PxpError> {
-        let private_key_scalar = NonZeroScalar::random(&mut OsRng);
+        let private_key_scalar = NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng));
         let private_key = SecretKey::from(private_key_scalar);
         let public_key: [u8; 33] = private_key
             .public_key()

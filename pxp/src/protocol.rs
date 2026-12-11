@@ -795,8 +795,8 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_signature_does_not_evict() {
-        let client_private_key = NonZeroScalar::random(&mut OsRng);
-        let authenticator_secret = SecretKey::random(&mut OsRng);
+        let client_private_key = NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng));
+        let authenticator_secret = SecretKey::generate_from_rng(&mut UnwrapErr(SysRng));
         let authenticator_public_key = authenticator_secret
             .public_key()
             .to_sec1_point(false)
@@ -905,7 +905,7 @@ mod tests {
             connection_type: PxpTunnelConnectionType::QrCode {
                 routing_id: "000000".into(),
                 tunnel_id: "00".repeat(16),
-                private_key: NonZeroScalar::random(&mut OsRng),
+                private_key: NonZeroScalar::generate_from_rng(&mut UnwrapErr(SysRng)),
             },
             tunnel_domain: "cable.example.com".into(),
             known_device_store: None,

@@ -141,9 +141,9 @@ impl PinUvAuthProtocolOne {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            EphemeralSecret::generate_from_rng(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            EphemeralSecret::generate_from_rng(&mut UnwrapErr(SysRng))
         };
         let public_key = private_key.public_key();
         Self {
@@ -338,9 +338,9 @@ impl PinUvAuthProtocolTwo {
             // For testing only!!
             // We need a deterministic, seedable RNG to be able to "predict" crypto-operations
             let mut rng = rand::rngs::StdRng::seed_from_u64(42);
-            EphemeralSecret::random(&mut rng)
+            EphemeralSecret::generate_from_rng(&mut rng)
         } else {
-            EphemeralSecret::random(&mut OsRng)
+            EphemeralSecret::generate_from_rng(&mut UnwrapErr(SysRng))
         };
         let public_key = private_key.public_key();
         Self {
