@@ -15,9 +15,9 @@
 
 use std::time::Duration;
 
-use aes::cipher::{block_padding::NoPadding, BlockDecryptMut};
+use aes::cipher::{block_padding::NoPadding, BlockModeDecrypt};
 use async_trait::async_trait;
-use cbc::cipher::{BlockEncryptMut, KeyIvInit};
+use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
 use cosey as cose;
 use hkdf::Hkdf;
 use hmac::Mac;

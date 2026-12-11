@@ -63,8 +63,8 @@ pub fn trial_decrypt_advert(eid_key: &[u8], candidate_advert: &[u8]) -> Option<[
     }
 
     let aes_key = eid_key.get(..32)?;
-    let cipher = Aes256::new(GenericArray::from_slice(aes_key));
-    let mut block = Block::clone_from_slice(advert_body);
+    let cipher = Aes256::new_from_slice(aes_key).ok()?;
+    let mut block = Block::try_from(advert_body).ok()?;
     cipher.decrypt_block(&mut block);
 
     if !reserved_bits_are_zero(&block) {
@@ -94,8 +94,8 @@ mod tests {
         }
         let (aes_key, mac_key) = eid_key.split_at(32);
 
-        let cipher = Aes256::new(GenericArray::from_slice(aes_key));
-        let mut block = Block::clone_from_slice(&plaintext);
+        let cipher = Aes256::new_from_slice(aes_key).unwrap();
+        let mut block = Block::from(plaintext);
         cipher.encrypt_block(&mut block);
 
         let tag = hmac_sha256(mac_key, &block).unwrap();
