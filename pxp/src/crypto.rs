@@ -1,4 +1,4 @@
-use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use aes::{Aes256, Block};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -83,7 +83,7 @@ mod tests {
     use super::hmac_sha256;
     use super::trial_decrypt_advert;
     use super::KeyPurpose;
-    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
     use aes::{Aes256, Block};
 
     /// Builds a self-consistent (eid_key, 20-byte advert) pair for a given plaintext.
