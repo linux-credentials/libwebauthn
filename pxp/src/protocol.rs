@@ -753,7 +753,8 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    use p256::elliptic_curve::Generate;
     use rand::rand_core::UnwrapErr;
     use rand::rngs::SysRng;
 
@@ -798,7 +799,7 @@ mod tests {
         let authenticator_secret = SecretKey::random(&mut OsRng);
         let authenticator_public_key = authenticator_secret
             .public_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec();
 

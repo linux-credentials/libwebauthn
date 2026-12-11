@@ -187,6 +187,7 @@ pub(crate) async fn connect(
 mod tests {
     use super::*;
     use crate::known_devices::{ClientPayload, ClientPayloadHint};
+    use p256::elliptic_curve::Generate;
     use p256::NonZeroScalar;
     use rand::rand_core::UnwrapErr;
     use rand::rngs::SysRng;

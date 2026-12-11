@@ -2,7 +2,8 @@ use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::{NonZeroScalar, SecretKey};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -161,7 +162,7 @@ impl PxpQrCodeDevice {
         let public_key: [u8; 33] = private_key
             .public_key()
             .as_affine()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes()
             .try_into()
             .map_err(|_| PxpError::InvalidKey)?;
