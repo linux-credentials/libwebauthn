@@ -754,7 +754,8 @@ mod tests {
 
     use async_trait::async_trait;
     use p256::elliptic_curve::sec1::ToEncodedPoint;
-    use rand::rngs::OsRng;
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
 
     #[derive(Debug, Default)]
     struct RecordingStore {

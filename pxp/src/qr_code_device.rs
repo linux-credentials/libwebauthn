@@ -4,8 +4,9 @@ use std::time::SystemTime;
 
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{NonZeroScalar, SecretKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde::Serialize;
 use serde_bytes::ByteArray;
 use serde_indexed::SerializeIndexed;
@@ -165,7 +166,7 @@ impl PxpQrCodeDevice {
             .try_into()
             .map_err(|_| PxpError::InvalidKey)?;
         let mut qr_secret = [0u8; 16];
-        OsRng.fill_bytes(&mut qr_secret);
+        UnwrapErr(SysRng).fill_bytes(&mut qr_secret);
 
         let current_unix_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)

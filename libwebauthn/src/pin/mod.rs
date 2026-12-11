@@ -26,7 +26,7 @@ use p256::{
     ecdh::EphemeralSecret, elliptic_curve::sec1::FromEncodedPoint, EncodedPoint,
     PublicKey as P256PublicKey,
 };
-use rand::{rngs::OsRng, thread_rng, Rng, SeedableRng};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, RngExt, SeedableRng};
 use sha2::{Digest, Sha256};
 use tracing::{error, instrument, warn, Level};
 use x509_parser::nom::AsBytes;
@@ -394,7 +394,7 @@ impl PinUvAuthProtocol for PinUvAuthProtocolTwo {
         })?;
 
         // Let iv be a 16-byte, random bytestring.
-        let iv: [u8; 16] = thread_rng().gen();
+        let iv: [u8; 16] = rand::rng().random();
 
         // Let ct be the AES-256-CBC encryption of demPlaintext using key and iv.
         // (No padding is performed as the size of demPlaintext is required to be a multiple of the AES block length.)

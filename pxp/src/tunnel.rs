@@ -188,7 +188,8 @@ mod tests {
     use super::*;
     use crate::known_devices::{ClientPayload, ClientPayloadHint};
     use p256::NonZeroScalar;
-    use rand::rngs::OsRng;
+    use rand::rand_core::UnwrapErr;
+    use rand::rngs::SysRng;
     use serde_bytes::ByteBuf;
 
     fn known_device_connection_type(public_key: Vec<u8>) -> PxpTunnelConnectionType {
