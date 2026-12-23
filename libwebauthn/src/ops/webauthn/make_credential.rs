@@ -775,31 +775,32 @@ impl DowngradableRequest<RegisterRequest> for MakeCredentialRequest {
         hasher.update(self.relying_party.id.as_bytes());
         let rp_id_hash = hasher.finalize().to_vec();
 
+        // FIDO AppID Exclusion (WebAuthn L3 §10.1.2): also look for each excluded credential
+        // under the legacy AppID.
+        let appid_exclude = self
+            .extensions
+            .as_ref()
+            .and_then(|e| e.appid_exclude.as_deref());
+        let app_ids = std::iter::once(self.relying_party.id.as_str()).chain(appid_exclude);
+        let exclude = self.exclude.as_deref().unwrap_or_default();
+        let registered_keys = app_ids
+            .flat_map(|app_id| {
+                exclude.iter().map(move |exclude| Ctap1RegisteredKey {
+                    version: Ctap1Version::U2fV2,
+                    key_handle: exclude.id.to_vec(),
+                    transports: exclude.transports.as_ref().and_then(|transports| {
+                        transports.iter().map(|t| t.try_into().ok()).collect()
+                    }),
+                    app_id: Some(app_id.to_owned()),
+                })
+            })
+            .collect();
+
         let downgraded = RegisterRequest {
             version: Ctap1Version::U2fV2,
             app_id_hash: rp_id_hash,
             challenge: self.client_data_hash(),
-            registered_keys: self
-                .exclude
-                .as_ref()
-                .unwrap_or(&vec![])
-                .iter()
-                .map(|exclude| Ctap1RegisteredKey {
-                    version: Ctap1Version::U2fV2,
-                    key_handle: exclude.id.to_vec(),
-                    transports: {
-                        match &exclude.transports {
-                            None => None,
-                            Some(ctap2_transports) => {
-                                let transports: Result<Vec<_>, _> =
-                                    ctap2_transports.iter().map(|t| t.try_into()).collect();
-                                transports.ok()
-                            }
-                        }
-                    },
-                    app_id: Some(self.relying_party.id.clone()),
-                })
-                .collect(),
+            registered_keys,
             require_user_presence: true,
             timeout: self.timeout,
         };

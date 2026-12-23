@@ -320,8 +320,13 @@ impl Preflight<Ctap1SignRequest> for Ctap1RegisterRequest {
             .registered_keys
             .iter()
             .map(|registered_key| {
+                // A key may have been registered under another AppID than the request's.
+                let app_id_hash = match &registered_key.app_id {
+                    Some(app_id) => Sha256::digest(app_id).to_vec(),
+                    None => self.app_id_hash.clone(),
+                };
                 Ctap1SignRequest::new_preflight(
-                    &self.app_id_hash,
+                    &app_id_hash,
                     &[0u8; 32],
                     &registered_key.key_handle,
                     self.timeout,
