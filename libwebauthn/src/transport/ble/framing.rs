@@ -7,6 +7,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 const INITIAL_FRAGMENT_HEADER_LENGTH: usize = 3; // 1B op, 2B length
 const INITIAL_FRAGMENT_MIN_LENGTH: usize = INITIAL_FRAGMENT_HEADER_LENGTH;
 const CONT_FRAGMENT_HEADER_LENGTH: usize = 1;
+const CONT_FRAGMENT_SEQ_MAX: u8 = 0x7F;
 const CONT_FRAGMENT_MIN_LENGTH: usize = CONT_FRAGMENT_HEADER_LENGTH; // 1B header, 1B data
 
 // https://fidoalliance.org/specs/fido-v2.0-ps-20190130/fido-client-to-authenticator-protocol-v2.0-ps-20190130.html#ble-constants
@@ -71,7 +72,8 @@ impl BleFrame {
                 .collect();
             fragment.append(&mut chunk);
             fragments.push(fragment);
-            seq += 1;
+            // SEQ wraps around to 0 after 0x7f, the high bit must stay cleared.
+            seq = (seq + 1) & CONT_FRAGMENT_SEQ_MAX;
         }
 
         Ok(fragments)
@@ -211,6 +213,25 @@ mod tests {
             vec![0x02, 0x08],
         ];
         assert_eq!(frame.fragments(4).unwrap(), expected)
+    }
+
+    // CTAP 2.2 §11.4.4: SEQ is 0x00..0x7f and wraps around to 0 after 0x7f. A set
+    // high bit would mark the fragment as the start of a new frame.
+    #[test]
+    fn encode_wraps_sequence_number() {
+        let data: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
+        let fragments = BleFrame::new(BleCommand::Msg, &data).fragments(20).unwrap();
+        assert!(fragments.len() > 0x101);
+
+        let sequence: Vec<u8> = fragments[1..].iter().map(|f| f[0]).collect();
+        let expected: Vec<u8> = (0..sequence.len()).map(|i| (i % 0x80) as u8).collect();
+        assert_eq!(sequence, expected);
+
+        let mut parser = BleFrameParser::new();
+        for fragment in &fragments {
+            parser.update(fragment).unwrap();
+        }
+        assert_eq!(parser.frame().unwrap().data, data);
     }
 
     #[test]
