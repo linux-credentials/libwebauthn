@@ -72,6 +72,13 @@ impl HidMessage {
         // Sequence fragments
         let mut seq: u8 = 0;
         while payload.peek().is_some() {
+            if seq > PACKET_CONT_SEQ_MAX {
+                return Err(IOError::new(
+                    IOErrorKind::InvalidData,
+                    format!("Payload is too large for packet size ({}), and would exceed maximum number of packets.", packet_size),
+                ));
+            }
+
             let mut packet = vec![];
             packet.write_u32::<BigEndian>(self.cid)?;
             packet.write_u8(seq)?;
@@ -83,13 +90,6 @@ impl HidMessage {
             packet.append(&mut chunk);
             packets.push(packet);
             seq += 1;
-
-            if seq > 0x7F {
-                return Err(IOError::new(
-                    IOErrorKind::InvalidData,
-                    format!("Payload is too large for packet size ({}), and would exceed maximum number of packets.", packet_size),
-                ));
-            }
         }
 
         Ok(packets)
@@ -314,6 +314,28 @@ mod tests {
         let msg = HidMessage::new(CHANNEL_ID, HidCommand::Msg, &[0x00; 0xFFFF]);
         assert_eq!(
             msg.packets(8).map_err(|err| err.kind()).unwrap_err(),
+            IOErrorKind::InvalidData
+        );
+    }
+
+    // CTAP 2.2 §11.2.4: with 64-byte packets the maximum payload is
+    // 64 - 7 + 128 * (64 - 5) = 7609 bytes.
+    #[test]
+    fn encode_maximum_payload() {
+        let msg = HidMessage::new(CHANNEL_ID, HidCommand::Cbor, &[0xAB; 7609]);
+        let packets = msg.packets(64).unwrap();
+        assert_eq!(packets.len(), 129);
+        assert_eq!(packets[128][4], 0x7F);
+
+        let mut parser = HidMessageParser::new();
+        for packet in &packets {
+            parser.update(packet).unwrap();
+        }
+        assert_eq!(parser.message().unwrap().payload, msg.payload);
+
+        let msg = HidMessage::new(CHANNEL_ID, HidCommand::Cbor, &[0xAB; 7610]);
+        assert_eq!(
+            msg.packets(64).map_err(|err| err.kind()).unwrap_err(),
             IOErrorKind::InvalidData
         );
     }
