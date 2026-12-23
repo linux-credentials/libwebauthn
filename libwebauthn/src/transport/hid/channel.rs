@@ -31,7 +31,7 @@ use crate::transport::device::SupportedProtocols;
 use crate::transport::hid::device::HidPipeBackend;
 use crate::transport::hid::error::HidError;
 use crate::transport::hid::framing::{
-    HidCommand, HidMessage, HidMessageParser, HidMessageParserState,
+    HidCommand, HidMessage, HidMessageParser, HidMessageParserState, BROADCAST_CID,
 };
 use crate::webauthn::error::WebAuthnError;
 use crate::Transport;
@@ -195,7 +195,22 @@ impl<'d> HidChannel<'d> {
         let request = HidMessage::broadcast(HidCommand::Init, &nonce);
 
         self.hid_send(&request).await?;
-        let response = self.hid_recv(timeout).await?;
+        let deadline = Instant::now() + timeout;
+        let response = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let response = self.hid_recv_on(BROADCAST_CID, remaining).await?;
+            // The broadcast channel is shared: skip replies to other applications.
+            if response.cmd == HidCommand::Init
+                && response
+                    .payload
+                    .get(..INIT_NONCE_LEN)
+                    .is_some_and(|payload_nonce| payload_nonce != nonce.as_slice())
+            {
+                debug!("Ignoring INIT response with another nonce");
+                continue;
+            }
+            break response;
+        };
 
         if response.cmd != HidCommand::Init {
             warn!(?response.cmd, "Invalid response to INIT request");
@@ -204,15 +219,6 @@ impl<'d> HidChannel<'d> {
 
         if response.payload.len() < INIT_PAYLOAD_LEN {
             warn!(len = response.payload.len(), "INIT payload is too small");
-            return Err(HidError::InvalidInit);
-        }
-
-        let payload_nonce = response
-            .payload
-            .get(..INIT_NONCE_LEN)
-            .ok_or(HidError::InvalidInit)?;
-        if payload_nonce != nonce.as_slice() {
-            warn!("INIT nonce mismatch");
             return Err(HidError::InvalidInit);
         }
 
@@ -353,6 +359,11 @@ impl<'d> HidChannel<'d> {
 
     #[instrument(level = Level::DEBUG, skip_all)]
     pub async fn hid_recv(&self, timeout: Duration) -> Result<HidMessage, HidError> {
+        self.hid_recv_on(self.init.cid, timeout).await
+    }
+
+    /// Receives the next message on the channel `cid`, except for keep-alives.
+    async fn hid_recv_on(&self, cid: u32, timeout: Duration) -> Result<HidMessage, HidError> {
         loop {
             let response = match &self.open_device {
                 OpenHidDevice::HidApiDevice(hidapi_device) => {
@@ -368,7 +379,12 @@ impl<'d> HidChannel<'d> {
                             return Err(HidError::DeviceLockPoisoned);
                         };
                         let (device, cancel_rx) = guard.deref_mut();
-                        Self::hid_recv_hidapi(device, cancel_rx, timeout)
+                        let read = |report: &mut [u8], read_for: Duration| {
+                            device
+                                .read_timeout(report, read_for.as_millis() as i32)
+                                .map_err(HidError::Read)
+                        };
+                        Self::hid_recv_reports(read, cancel_rx, cid, timeout)
                     })
                     .await
                     .map_err(HidError::TaskJoin)?
@@ -404,9 +420,12 @@ impl<'d> HidChannel<'d> {
         }
     }
 
-    fn hid_recv_hidapi(
-        device: &hidapi::HidDevice,
+    /// Assembles a message from the input reports returned by `read`. Every application that
+    /// has the device open sees all of its reports, so those for other channels are skipped.
+    fn hid_recv_reports(
+        read: impl Fn(&mut [u8], Duration) -> Result<usize, HidError>,
         cancel_rx: &mut Receiver<CancelHidOperation>,
+        cid: u32,
         timeout: Duration,
     ) -> Result<HidMessage, HidError> {
         let mut parser = HidMessageParser::new();
@@ -430,9 +449,7 @@ impl<'d> HidChannel<'d> {
             let read_for = remaining.min(HID_READ_POLL_INTERVAL);
 
             let mut report = [0; PACKET_SIZE];
-            let bytes_read = device
-                .read_timeout(&mut report, read_for.as_millis() as i32)
-                .map_err(HidError::Read)?;
+            let bytes_read = read(&mut report, read_for)?;
             if bytes_read == 0 {
                 // hidapi signals per-iteration timeout as Ok(0); retry
                 // against the remaining budget rather than passing the
@@ -442,6 +459,10 @@ impl<'d> HidChannel<'d> {
             }
             debug!(len = bytes_read, "Received HID report");
             trace!(?report);
+            if !report.starts_with(&cid.to_be_bytes()) {
+                debug!("Ignoring HID report for another channel");
+                continue;
+            }
             if let HidMessageParserState::Done =
                 parser.update(&report).map_err(HidError::FrameParse)?
             {
@@ -609,5 +630,65 @@ impl Ctap2AuthTokenStore for HidChannel<'_> {
 
     fn persistent_token_store(&self) -> Option<Arc<dyn PersistentTokenStore>> {
         self.persistent_token_store.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    const OWN_CID: u32 = 0x0102_0304;
+    const OTHER_CID: u32 = 0x0A0B_0C0D;
+
+    fn reports(cid: u32, cmd: HidCommand, payload: &[u8]) -> Vec<Vec<u8>> {
+        let mut packets = HidMessage::new(cid, cmd, payload)
+            .packets(PACKET_SIZE)
+            .unwrap();
+        for packet in packets.iter_mut() {
+            packet.resize(PACKET_SIZE, 0);
+        }
+        packets
+    }
+
+    fn receive(reports: Vec<Vec<u8>>, timeout: Duration) -> Result<HidMessage, HidError> {
+        let reports = RefCell::new(VecDeque::from(reports));
+        let read = |buf: &mut [u8], read_for: Duration| {
+            let Some(report) = reports.borrow_mut().pop_front() else {
+                std::thread::sleep(read_for);
+                return Ok(0);
+            };
+            buf.copy_from_slice(&report);
+            Ok(report.len())
+        };
+        let (_tx, mut cancel_rx) = mpsc::channel(1);
+        HidChannel::hid_recv_reports(read, &mut cancel_rx, OWN_CID, timeout)
+    }
+
+    #[test]
+    fn reports_for_other_channels_are_ignored() {
+        let foreign = reports(OTHER_CID, HidCommand::Cbor, &[0xEE; 100]);
+        let own = reports(OWN_CID, HidCommand::Cbor, &[0x11; 100]);
+
+        // A complete foreign response first, then one interleaved with our own.
+        let sequence = vec![
+            foreign[0].clone(),
+            foreign[1].clone(),
+            own[0].clone(),
+            foreign[0].clone(),
+            foreign[1].clone(),
+            own[1].clone(),
+        ];
+        let message = receive(sequence, Duration::from_secs(5)).unwrap();
+        assert_eq!(message.cid, OWN_CID);
+        assert_eq!(message.payload, vec![0x11; 100]);
+    }
+
+    #[test]
+    fn foreign_response_alone_times_out() {
+        let foreign = reports(OTHER_CID, HidCommand::Cbor, &[0xEE; 10]);
+        let result = receive(foreign, Duration::from_millis(50));
+        assert!(matches!(result, Err(HidError::Timeout)), "{result:?}");
     }
 }
