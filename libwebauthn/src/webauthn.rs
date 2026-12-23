@@ -30,7 +30,7 @@ use crate::ops::webauthn::{
 use crate::ops::webauthn::{MakeCredentialRequest, MakeCredentialResponse};
 use crate::proto::ctap1::Ctap1;
 use crate::proto::ctap2::cbor::CborRequest;
-use crate::proto::ctap2::preflight::{ctap2_preflight, ctap2_preflight_with_appid};
+use crate::proto::ctap2::preflight::ctap2_preflight;
 use crate::proto::ctap2::{
     Ctap2, Ctap2ClientPinRequest, Ctap2GetAssertionRequest, Ctap2GetAssertionResponse,
     Ctap2GetInfoResponse, Ctap2MakeCredentialRequest, Ctap2PublicKeyCredentialDescriptor,
@@ -239,23 +239,38 @@ async fn make_credential_fido2<C: Channel>(
     }
     if C::supports_preflight() {
         if let Some(exclude_list) = ctap2_request.exclude.clone() {
-            // FIDO AppID Exclusion (WebAuthn L3 §10.1.2): if the relying
-            // party supplied a legacy AppID, the preflight must test
-            // each excludeList entry against both `SHA-256(rp.id)` and
-            // `SHA-256(appidExclude)` so that legacy U2F-keyed
-            // credentials are correctly detected.
+            let client_data_hash = op.client_data_hash();
+            let filtered_exclude_list = ctap2_preflight(
+                channel,
+                &exclude_list,
+                &client_data_hash,
+                &op.relying_party.id,
+            )
+            .await?;
+
+            // FIDO AppID Exclusion (WebAuthn L3 §10.1.2): legacy U2F credentials are keyed by
+            // `SHA-256(appidExclude)`. The authenticator only matches the excludeList against
+            // rp.id, so it would not refuse the registration for them. We have to do it.
             let appid_exclude = op
                 .extensions
                 .as_ref()
                 .and_then(|e| e.appid_exclude.as_deref());
-            let filtered_exclude_list = ctap2_preflight_with_appid(
-                channel,
-                &exclude_list,
-                &op.client_data_hash(),
-                &op.relying_party.id,
-                appid_exclude,
-            )
-            .await?;
+            if let (true, Some(appid)) = (filtered_exclude_list.is_empty(), appid_exclude) {
+                let legacy_credentials =
+                    ctap2_preflight(channel, &exclude_list, &client_data_hash, appid).await?;
+                if !legacy_credentials.is_empty() {
+                    // The spec requires user consent before the RP learns about the credential,
+                    // so run a dummy request and ignore its result.
+                    warn!("Found an excluded credential under appidExclude. Sending dummy request and erroring out");
+                    channel
+                        .send_ux_update(UvUpdate::PresenceRequired.into())
+                        .await;
+                    let _ = channel
+                        .ctap2_make_credential(&Ctap2MakeCredentialRequest::dummy(), op.timeout)
+                        .await;
+                    return Err(WebAuthnError::Ctap(CtapError::CredentialExcluded));
+                }
+            }
             ctap2_request.exclude = Some(filtered_exclude_list);
         }
     }

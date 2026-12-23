@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use libwebauthn::ops::webauthn::{
-    GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest, ResidentKeyRequirement,
-    UserVerificationRequirement,
+    GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest,
+    MakeCredentialsRequestExtensions, ResidentKeyRequirement, UserVerificationRequirement,
 };
 use libwebauthn::proto::ctap2::preflight::{ctap2_preflight, ctap2_preflight_with_appid};
 use libwebauthn::proto::ctap2::{
@@ -47,8 +47,23 @@ async fn make_credential_call_with_rp(
     exclude_list: Option<Vec<Ctap2PublicKeyCredentialDescriptor>>,
     rp_id: &str,
 ) -> Result<(Ctap2PublicKeyCredentialDescriptor, [u8; 32]), WebAuthnError<HidError>> {
+    let make_credentials_request = make_credential_request(user_id, exclude_list, rp_id);
+    let response = channel
+        .webauthn_make_credential(&make_credentials_request)
+        .await;
+    response.map(|x| {
+        let challenge = make_credentials_request.challenge.try_into().unwrap();
+        ((&x.authenticator_data).try_into().unwrap(), challenge)
+    })
+}
+
+fn make_credential_request(
+    user_id: &[u8],
+    exclude_list: Option<Vec<Ctap2PublicKeyCredentialDescriptor>>,
+    rp_id: &str,
+) -> MakeCredentialRequest {
     let challenge: [u8; 32] = thread_rng().gen();
-    let make_credentials_request = MakeCredentialRequest {
+    MakeCredentialRequest {
         hints: vec![],
         authenticator_attachment: None,
         origin: rp_id.to_owned(),
@@ -64,12 +79,7 @@ async fn make_credential_call_with_rp(
         extensions: None,
         timeout: TIMEOUT,
         top_origin: None,
-    };
-
-    let response = channel
-        .webauthn_make_credential(&make_credentials_request)
-        .await;
-    response.map(|x| ((&x.authenticator_data).try_into().unwrap(), challenge))
+    }
 }
 
 async fn get_assertion_call(
@@ -322,6 +332,52 @@ async fn preflight_with_appid_exclude_finds_legacy_credential() {
         "With appid_exclude set, the legacy credential should be detected"
     );
     assert_eq!(filtered_with_appid[0].id, legacy_credential.id);
+}
+
+#[test(tokio::test)]
+async fn make_credential_appid_exclude_refuses_legacy_credential() {
+    // WebAuthn L3 §10.1.2: an authenticator that holds an excluded credential
+    // under the legacy AppID must not be registered again.
+    let mut device = get_virtual_device();
+    let mut channel = device.channel(ChannelSettings::default()).await.unwrap();
+
+    let user_id: [u8; 32] = thread_rng().gen();
+    let (legacy_credential, _) =
+        make_credential_call_with_rp(&mut channel, &user_id, None, "legacy.example.org")
+            .await
+            .expect("Failed to register legacy credential");
+
+    let mut request = make_credential_request(&user_id, None, "example.org");
+    request.exclude = Some(vec![create_credential(&[1; 16]), legacy_credential]);
+
+    // Without the extension the legacy credential does not count.
+    channel
+        .webauthn_make_credential(&request)
+        .await
+        .expect("Failed to register without appidExclude");
+
+    request.extensions = Some(MakeCredentialsRequestExtensions {
+        appid_exclude: Some("legacy.example.org".to_owned()),
+        ..Default::default()
+    });
+    let result = channel.webauthn_make_credential(&request).await;
+    assert!(
+        matches!(
+            result,
+            Err(WebAuthnError::Ctap(CtapError::CredentialExcluded))
+        ),
+        "expected CredentialExcluded, got {result:?}"
+    );
+
+    // An unrelated AppID does not block the registration.
+    request.extensions = Some(MakeCredentialsRequestExtensions {
+        appid_exclude: Some("other.example.org".to_owned()),
+        ..Default::default()
+    });
+    channel
+        .webauthn_make_credential(&request)
+        .await
+        .expect("Failed to register with an unrelated appidExclude");
 }
 
 #[test(tokio::test)]
