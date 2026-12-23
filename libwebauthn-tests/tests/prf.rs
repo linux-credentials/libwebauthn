@@ -982,3 +982,139 @@ async fn test_webauthn_prf_upgrades_uv_at_assertion() {
     let mut state_recv = assertion_updates.await.unwrap();
     assert_eq!(state_recv.try_recv(), Err(TryRecvError::Empty));
 }
+
+/// evalByCredential must be evaluated with the entry of the credential that is returned
+/// (WebAuthn L3 §10.1.4), also when the allowList names credentials of other devices or
+/// several credentials of this one.
+#[test(tokio::test)]
+async fn test_webauthn_prf_eval_by_credential_selects_returned_credential() {
+    let mut device = get_virtual_device();
+    let mut channel = device.channel(ChannelSettings::default()).await.unwrap();
+    channel
+        .change_pin(String::from("1234"), TIMEOUT)
+        .await
+        .unwrap();
+    let mut state_recv = channel.get_ux_update_receiver();
+    let updates = tokio::spawn(async move {
+        while let Ok(update) = state_recv.recv().await {
+            if let UvUpdate::PinRequired(update) = update {
+                let _ = update.send_pin("1234");
+            }
+        }
+    });
+
+    let mut credentials: Vec<Ctap2PublicKeyCredentialDescriptor> = Vec::new();
+    for user in [[1u8; 32], [2u8; 32]] {
+        let request = MakeCredentialRequest {
+            hints: vec![],
+            authenticator_attachment: None,
+            origin: "example.org".to_owned(),
+            challenge: vec![0; 32],
+            relying_party: Ctap2PublicKeyCredentialRpEntity::new("example.org", "example.org"),
+            user: Ctap2PublicKeyCredentialUserEntity::new(&user, "mario.rossi", "Mario Rossi"),
+            resident_key: Some(ResidentKeyRequirement::Discouraged),
+            user_verification: UserVerificationRequirement::Preferred,
+            algorithms: vec![Ctap2CredentialType::default()],
+            attestation: None,
+            attestation_formats: vec![],
+            exclude: None,
+            extensions: Some(MakeCredentialsRequestExtensions {
+                prf: Some(MakeCredentialPrfInput { eval: None }),
+                ..Default::default()
+            }),
+            timeout: TIMEOUT,
+            top_origin: None,
+        };
+        let response = channel.webauthn_make_credential(&request).await.unwrap();
+        credentials.push((&response.authenticator_data).try_into().unwrap());
+    }
+
+    let salt = |first: u8| PrfInputValue {
+        first: vec![first; 32],
+        second: None,
+    };
+    // Reference: a single credential evaluated with a single salt.
+    let mut reference = Vec::new();
+    for (credential, first) in credentials.iter().zip([1u8, 2]) {
+        let prf = PrfInput {
+            eval: Some(salt(first)),
+            eval_by_credential: HashMap::new(),
+        };
+        reference.push(prf_assertion(&mut channel, vec![credential.clone()], prf).await);
+    }
+
+    let absent: Vec<Ctap2PublicKeyCredentialDescriptor> = (10..18u8)
+        .map(|id| Ctap2PublicKeyCredentialDescriptor {
+            id: vec![id; 54].into(),
+            ..credentials[0].clone()
+        })
+        .collect();
+    let mut eval_by_credential: HashMap<String, PrfInputValue> = absent
+        .iter()
+        .map(|c| (base64_url::encode(&c.id), salt(c.id[0])))
+        .collect();
+    eval_by_credential.insert(base64_url::encode(&credentials[0].id), salt(1));
+    eval_by_credential.insert(base64_url::encode(&credentials[1].id), salt(2));
+
+    for present in [
+        vec![credentials[0].clone()],
+        vec![credentials[1].clone()],
+        credentials.clone(),
+        credentials.iter().rev().cloned().collect(),
+    ] {
+        let allow = [absent.clone(), present].concat();
+        let prf = PrfInput {
+            eval: None,
+            eval_by_credential: eval_by_credential.clone(),
+        };
+        let (id, output) = prf_assertion(&mut channel, allow, prf).await;
+        let expected = reference
+            .iter()
+            .find(|(reference_id, _)| *reference_id == id)
+            .expect("returned an unknown credential");
+        assert_eq!(output, expected.1, "PRF evaluated with a foreign salt");
+    }
+
+    // Only the second credential has an entry and there is no `eval` fallback.
+    let prf = PrfInput {
+        eval: None,
+        eval_by_credential: HashMap::from([(base64_url::encode(&credentials[1].id), salt(2))]),
+    };
+    assert_eq!(
+        prf_assertion(&mut channel, credentials.clone(), prf).await,
+        reference[1]
+    );
+    updates.abort();
+}
+
+/// Runs getAssertion and returns the credential id and the first PRF result.
+async fn prf_assertion(
+    channel: &mut HidChannel<'_>,
+    allow: Vec<Ctap2PublicKeyCredentialDescriptor>,
+    prf: PrfInput,
+) -> (Vec<u8>, [u8; 32]) {
+    let request = GetAssertionRequest {
+        hints: vec![],
+        relying_party_id: "example.org".to_owned(),
+        origin: "example.org".to_owned(),
+        challenge: vec![0; 32],
+        allow,
+        user_verification: UserVerificationRequirement::Preferred,
+        extensions: Some(GetAssertionRequestExtensions {
+            prf: Some(prf),
+            ..Default::default()
+        }),
+        timeout: TIMEOUT,
+        top_origin: None,
+    };
+    let response = channel.webauthn_get_assertion(&request).await.unwrap();
+    let assertion = &response.assertions[0];
+    let results = assertion
+        .unsigned_extensions_output
+        .as_ref()
+        .and_then(|e| e.prf.as_ref())
+        .and_then(|prf| prf.results.as_ref())
+        .expect("no PRF results");
+    let id = assertion.credential_id.as_ref().expect("no credential id");
+    (id.id.to_vec(), results.first)
+}

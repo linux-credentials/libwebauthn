@@ -179,6 +179,33 @@ impl Ctap2GetAssertionRequest {
     }
 }
 
+impl Ctap2GetAssertionRequest {
+    /// hmac-secret carries the salts of a single credential. If a PRF evalByCredential entry
+    /// matches the allowList, narrow the list to that credential, so that the authenticator
+    /// cannot evaluate the salts with another one. Must only be called after preflight, when
+    /// all entries are known to be present on the authenticator.
+    pub(crate) fn select_prf_credential(&mut self) {
+        let Some(GetAssertionHmacOrPrfInput::Prf(prf_input)) = self
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.hmac_or_prf.as_ref())
+        else {
+            return;
+        };
+        // Malformed keys are reported by calculate_hmac().
+        let selected = Ctap2GetAssertionRequestExtensions::find_eval_by_credential(
+            &prf_input.eval_by_credential,
+            &self.allow,
+        )
+        .ok()
+        .flatten()
+        .map(|(credential, _)| credential.clone());
+        if let Some(credential) = selected {
+            self.allow = vec![credential];
+        }
+    }
+}
+
 impl From<GetAssertionRequest> for Ctap2GetAssertionRequest {
     fn from(op: GetAssertionRequest) -> Self {
         let client_data_hash = ByteBuf::from(op.client_data_hash());
@@ -392,8 +419,24 @@ impl Ctap2GetAssertionRequestExtensions {
             return Err(PlatformError::NotSupported);
         }
 
-        // 4.0 Let ev be null, and try to find any applicable PRF input(s):
-        let mut ev = None;
+        // 4.1 If evalByCredential is present and contains an entry whose key is the base64url encoding of the credential ID that will be returned, let ev be the value of that entry.
+        let ev = Self::find_eval_by_credential(eval_by_credential, allow_list)?
+            .map(|(_, prf_value)| prf_value)
+            //  4.2 If ev is null and eval is present, then let ev be the value of eval.
+            .or(eval.as_ref());
+
+        // 5. If ev is not null, derive salt1/salt2 per WebAuthn L3.
+        Ok(ev.map(PrfInputValue::to_hmac_secret_input))
+    }
+
+    /// Finds the first credential of `allow_list` that has an entry in `eval_by_credential`.
+    /// Follows the order of the list, as iterating the map would pick a random match.
+    fn find_eval_by_credential<'a>(
+        eval_by_credential: &'a HashMap<String, PrfInputValue>,
+        allow_list: &'a [Ctap2PublicKeyCredentialDescriptor],
+    ) -> Result<Option<(&'a Ctap2PublicKeyCredentialDescriptor, &'a PrfInputValue)>, PlatformError>
+    {
+        let mut by_id = HashMap::new();
         for (enc_cred_id, prf_value) in eval_by_credential {
             // 2. If any key in evalByCredential is the empty string, or is not a valid base64url encoding, or does not equal the id of some element of allowCredentials after performing base64url decoding, then return a DOMException whose name is “SyntaxError”.
             if enc_cred_id.is_empty() {
@@ -401,22 +444,14 @@ impl Ctap2GetAssertionRequestExtensions {
             }
             let cred_id =
                 base64_url::decode(enc_cred_id).map_err(|_| PlatformError::SyntaxError)?;
-
-            // 4.1 If evalByCredential is present and contains an entry whose key is the base64url encoding of the credential ID that will be returned, let ev be the value of that entry.
-            let found_cred_id = allow_list.iter().find(|x| x.id == cred_id);
-            if found_cred_id.is_some() {
-                ev = Some(prf_value);
-                break;
-            }
+            by_id.insert(cred_id, prf_value);
         }
 
-        //  4.2 If ev is null and eval is present, then let ev be the value of eval.
-        if ev.is_none() {
-            ev = eval.as_ref();
-        }
-
-        // 5. If ev is not null, derive salt1/salt2 per WebAuthn L3.
-        Ok(ev.map(PrfInputValue::to_hmac_secret_input))
+        Ok(allow_list.iter().find_map(|credential| {
+            by_id
+                .get(credential.id.as_slice())
+                .map(|prf_value| (credential, *prf_value))
+        }))
     }
 }
 
