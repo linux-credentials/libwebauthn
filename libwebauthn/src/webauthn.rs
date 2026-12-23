@@ -361,6 +361,7 @@ async fn get_assertion_fido2<C: Channel>(
             return Err(WebAuthnError::Ctap(CtapError::NoCredentials));
         }
         ctap2_request.allow = filtered_allow_list;
+        ctap2_request.select_prf_credential();
     } else if ctap2_request.allow.is_empty() && !op.allow.is_empty() {
         // No preflight (cable): all entries were oversized, so don't fall through to an empty allowList.
         return Err(WebAuthnError::Ctap(CtapError::NoCredentials));
@@ -368,7 +369,7 @@ async fn get_assertion_fido2<C: Channel>(
 
     enforce_get_assertion_limits(&ctap2_request, &get_info_response)?;
 
-    let response = loop {
+    let mut response = loop {
         let uv_auth_used = user_verification(
             channel,
             op.user_verification,
@@ -381,7 +382,7 @@ async fn get_assertion_fido2<C: Channel>(
         // so only send out the UvUpdate after we are done with hmac.
         if let Some(auth_data) = channel.get_auth_data() {
             if let Some(e) = ctap2_request.extensions.as_mut() {
-                e.calculate_hmac(&op.allow, auth_data)?;
+                e.calculate_hmac(&ctap2_request.allow, auth_data)?;
             }
         }
 
@@ -424,6 +425,13 @@ async fn get_assertion_fido2<C: Channel>(
         };
 
     validate_rp_id_hash(&response)?;
+    // The authenticator may omit the credential if the allowList it received has one entry.
+    // Preflight can shrink a longer list to that, so look at the request that was sent.
+    if response.credential_id.is_none() {
+        if let [credential] = ctap2_request.allow.as_slice() {
+            response.credential_id = Some(credential.clone());
+        }
+    }
     // Cap iteration so a hostile numberOfCredentials cannot force an unbounded loop.
     let max_count = get_info_response
         .max_credential_count_in_list()
@@ -1090,6 +1098,48 @@ mod tests {
                     PlatformError::InvalidDeviceResponse
                 ))
             ));
+        }
+
+        // Preflight shrinks the allowList to one entry, so CTAP 2.2 §6.2.2 lets the
+        // authenticator omit the credential from its response.
+        #[tokio::test]
+        async fn credential_id_is_filled_in_after_preflight() {
+            let info = Ctap2GetInfoResponse::default();
+            let absent = descriptor(&[1u8; 16]);
+            let present = descriptor(&[2u8; 16]);
+            let op = assertion_request(vec![absent.clone(), present.clone()]);
+
+            // Preflight sends the plain request with "up" and "uv" cleared.
+            let preflight = |credential: &Ctap2PublicKeyCredentialDescriptor| -> CborRequest {
+                let single = assertion_request(vec![credential.clone()]);
+                let mut request =
+                    Ctap2GetAssertionRequest::from_webauthn_request(&single, &info).unwrap();
+                let options = request.options.as_mut().unwrap();
+                options.require_user_presence = false;
+                options.require_user_verification = false;
+                (&request).try_into().unwrap()
+            };
+            let mut expected_request =
+                Ctap2GetAssertionRequest::from_webauthn_request(&op, &info).unwrap();
+            expected_request.allow = vec![present.clone()];
+            let expected_cbor: CborRequest = (&expected_request).try_into().unwrap();
+
+            let mut channel = MockChannel::new();
+            let get_info_request = CborRequest::new(Ctap2CommandCode::AuthenticatorGetInfo);
+            channel.push_command_pair(get_info_request.clone(), get_info_response(&info));
+            channel.push_command_pair(
+                preflight(&absent),
+                CborResponse {
+                    status_code: CtapError::NoCredentials,
+                    data: None,
+                },
+            );
+            channel.push_command_pair(preflight(&present), get_assertion_response());
+            channel.push_command_pair(get_info_request, get_info_response(&info));
+            channel.push_command_pair(expected_cbor, get_assertion_response());
+
+            let response = get_assertion_fido2(&mut channel, &op).await.unwrap();
+            assert_eq!(response.assertions[0].credential_id, Some(present));
         }
     }
 }
