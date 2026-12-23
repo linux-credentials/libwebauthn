@@ -42,6 +42,10 @@ use crate::UvUpdate;
 
 use pin_uv_auth_token::{user_verification, UsedPinUvAuthToken};
 
+/// Upper bound on the assertions collected for one request. This is deliberately not
+/// maxCredentialCountInList, which limits the allowList and excludeList only.
+const MAX_ASSERTIONS: usize = 255;
+
 // See W3C webauthn#2337.
 fn prf_forces_uv_upgrade(prf_present: bool, uv: UserVerificationRequirement) -> bool {
     prf_present && !uv.is_required()
@@ -425,10 +429,7 @@ async fn get_assertion_fido2<C: Channel>(
 
     validate_rp_id_hash(&response)?;
     // Cap iteration so a hostile numberOfCredentials cannot force an unbounded loop.
-    let max_count = get_info_response
-        .max_credential_count_in_list()
-        .unwrap_or(255);
-    let count = (response.credentials_count.unwrap_or(1) as usize).min(max_count);
+    let count = (response.credentials_count.unwrap_or(1) as usize).min(MAX_ASSERTIONS);
     let mut ctap_responses = vec![response];
     for i in 1..count {
         debug!(i, "Fetching additional credential");
@@ -1038,12 +1039,14 @@ mod tests {
             assert_eq!(enforce_get_assertion_limits(&request, &info), Ok(()));
         }
 
-        #[tokio::test]
-        async fn get_next_assertion_iteration_is_bounded() {
-            let info = Ctap2GetInfoResponse {
-                max_credential_count: Some(2),
-                ..Default::default()
-            };
+        /// Answers one getAssertion with `number_of_credentials`, followed by `queued`
+        /// getNextAssertion responses, and returns the number of assertions collected.
+        /// Fetching more than `queued` panics.
+        async fn collect_assertions(
+            info: Ctap2GetInfoResponse,
+            number_of_credentials: u32,
+            queued: usize,
+        ) -> usize {
             let op = assertion_request(vec![]);
             let expected_request =
                 Ctap2GetAssertionRequest::from_webauthn_request(&op, &info).unwrap();
@@ -1056,14 +1059,33 @@ mod tests {
             channel.push_command_pair(get_info_request, get_info_response(&info));
             channel.push_command_pair(
                 expected_cbor,
-                get_assertion_response_with(&hash, Some(u32::MAX)),
+                get_assertion_response_with(&hash, Some(number_of_credentials)),
             );
-            // Only one getNextAssertion is queued, so unbounded iteration would panic.
-            let next_request = CborRequest::new(Ctap2CommandCode::AuthenticatorGetNextAssertion);
-            channel.push_command_pair(next_request, get_assertion_response_with(&hash, None));
+            for _ in 0..queued {
+                let next_request =
+                    CborRequest::new(Ctap2CommandCode::AuthenticatorGetNextAssertion);
+                channel.push_command_pair(next_request, get_assertion_response_with(&hash, None));
+            }
 
             let result = get_assertion_fido2(&mut channel, &op).await;
-            assert!(result.is_ok(), "bounded iteration failed: {result:?}");
+            result.expect("getAssertion failed").assertions.len()
+        }
+
+        #[tokio::test]
+        async fn get_next_assertion_iteration_is_bounded() {
+            let info = Ctap2GetInfoResponse::default();
+            assert_eq!(collect_assertions(info, u32::MAX, 254).await, 255);
+        }
+
+        // maxCredentialCountInList bounds the allowList and excludeList. An authenticator can
+        // hold more discoverable credentials for an RP than that.
+        #[tokio::test]
+        async fn get_next_assertion_is_not_limited_by_max_credential_count_in_list() {
+            let info = Ctap2GetInfoResponse {
+                max_credential_count: Some(8),
+                ..Default::default()
+            };
+            assert_eq!(collect_assertions(info, 12, 11).await, 12);
         }
 
         #[tokio::test]
